@@ -5,6 +5,9 @@ import {
   userHealthGoals,
   wellnessCheckins,
   mealPlans,
+  conversations,
+  messages,
+  passwordResetTokens,
   type User,
   type UpsertUser,
   type UserProfile,
@@ -17,7 +20,7 @@ import {
   type InsertWellnessCheckin,
 } from "@shared/schema";
 import { db } from "./db";
-import { eq, asc, and } from "drizzle-orm";
+import { eq, asc, and, count, lt } from "drizzle-orm";
 
 export interface IStorage {
   getUser(id: string): Promise<User | undefined>;
@@ -39,6 +42,16 @@ export interface IStorage {
 
   getMealPlan(userId: string, goal: string): Promise<any | undefined>;
   saveMealPlan(userId: string, goal: string, planData: any): Promise<void>;
+
+  createPasswordResetToken(userId: string, token: string, expiresAt: Date): Promise<void>;
+  getPasswordResetToken(token: string): Promise<any | undefined>;
+  markTokenUsed(tokenId: number): Promise<void>;
+  deleteExpiredTokens(): Promise<void>;
+
+  getFirstUser(): Promise<User | undefined>;
+  getAdminUsers(): Promise<any[]>;
+  getAdminStats(): Promise<{ totalUsers: number; quizCompleted: number; wellnessCheckins: number; totalConversations: number }>;
+  getAdminConversations(): Promise<any[]>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -168,6 +181,75 @@ export class DatabaseStorage implements IStorage {
     } else {
       await db.insert(mealPlans).values({ userId, goal, planData });
     }
+  }
+
+  async createPasswordResetToken(userId: string, token: string, expiresAt: Date): Promise<void> {
+    await db.delete(passwordResetTokens).where(eq(passwordResetTokens.userId, userId));
+    await db.insert(passwordResetTokens).values({ userId, token, expiresAt });
+  }
+
+  async getPasswordResetToken(token: string): Promise<any | undefined> {
+    const result = await db.select().from(passwordResetTokens).where(eq(passwordResetTokens.token, token));
+    return result[0];
+  }
+
+  async markTokenUsed(tokenId: number): Promise<void> {
+    await db.update(passwordResetTokens).set({ usedAt: new Date() }).where(eq(passwordResetTokens.id, tokenId));
+  }
+
+  async deleteExpiredTokens(): Promise<void> {
+    await db.delete(passwordResetTokens).where(lt(passwordResetTokens.expiresAt, new Date()));
+  }
+
+  async getFirstUser(): Promise<User | undefined> {
+    const result = await db.select().from(users).orderBy(asc(users.createdAt)).limit(1);
+    return result[0];
+  }
+
+  async getAdminUsers(): Promise<any[]> {
+    const allUsers = await db.select().from(users).orderBy(asc(users.createdAt));
+    return Promise.all(allUsers.map(async (u) => {
+      const doshaRows = await db.select({ primaryDosha: doshaAssessments.primaryDosha })
+        .from(doshaAssessments).where(eq(doshaAssessments.userId, u.id)).orderBy(asc(doshaAssessments.createdAt));
+      const goalRows = await db.select({ goalType: userHealthGoals.goalType })
+        .from(userHealthGoals).where(eq(userHealthGoals.userId, u.id));
+      return {
+        id: u.id,
+        email: u.email,
+        firstName: u.firstName,
+        lastName: u.lastName,
+        createdAt: u.createdAt,
+        lastActive: u.updatedAt,
+        primaryDosha: doshaRows[doshaRows.length - 1]?.primaryDosha ?? null,
+        healthGoal: goalRows[0]?.goalType ?? null,
+      };
+    }));
+  }
+
+  async getAdminStats(): Promise<{ totalUsers: number; quizCompleted: number; wellnessCheckins: number; totalConversations: number }> {
+    const [[u], [q], [w], [c]] = await Promise.all([
+      db.select({ value: count() }).from(users),
+      db.select({ value: count() }).from(doshaAssessments),
+      db.select({ value: count() }).from(wellnessCheckins),
+      db.select({ value: count() }).from(conversations),
+    ]);
+    return {
+      totalUsers: Number(u?.value ?? 0),
+      quizCompleted: Number(q?.value ?? 0),
+      wellnessCheckins: Number(w?.value ?? 0),
+      totalConversations: Number(c?.value ?? 0),
+    };
+  }
+
+  async getAdminConversations(): Promise<any[]> {
+    const allConvs = await db.select().from(conversations).orderBy(asc(conversations.createdAt));
+    return Promise.all(allConvs.map(async (c) => {
+      const [msgs, userRows] = await Promise.all([
+        db.select().from(messages).where(eq(messages.conversationId, c.id)).orderBy(asc(messages.createdAt)),
+        db.select({ email: users.email, firstName: users.firstName }).from(users).where(eq(users.id, c.userId)),
+      ]);
+      return { ...c, messages: msgs, userEmail: userRows[0]?.email, userName: userRows[0]?.firstName };
+    }));
   }
 }
 

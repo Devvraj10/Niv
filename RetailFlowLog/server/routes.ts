@@ -1,5 +1,8 @@
-import type { Express, Request, Response, NextFunction } from "express";
+import type { Express, Request, Response, NextFunction, RequestHandler } from "express";
 import { createServer, type Server } from "http";
+import { readFileSync, writeFileSync } from "fs";
+import { join, dirname } from "path";
+import { fileURLToPath } from "url";
 import { storage } from "./storage";
 import { setupAuth, isAuthenticated } from "./replitAuth";
 import { getFilteredFoods } from "./foodFilter";
@@ -12,6 +15,7 @@ import {
   parseMealPlanResponse,
   type MealPlanContext,
 } from "./mealPlanBuilder";
+import { generateDoshaExplanation, generateWellnessInsights } from "./aiInsights";
 import { 
   insertUserProfileSchema, 
   insertDoshaAssessmentSchema,
@@ -34,18 +38,6 @@ export async function registerRoutes(
   registerChatRoutes(app);
 
   // Gemini configuration removed — external LLM integration disabled
-
-  // Get current authenticated user
-  app.get("/api/auth/user", isAuthenticated, async (req: any, res) => {
-    try {
-      const userId = req.userId;
-      const user = await storage.getUser(userId);
-      res.json(user);
-    } catch (error) {
-      console.error("Error fetching user:", error);
-      res.status(500).json({ message: "Failed to fetch user" });
-    }
-  });
 
   // Get user profile
   app.get("/api/profile", isAuthenticated, async (req: any, res) => {
@@ -393,6 +385,155 @@ export async function registerRoutes(
       }
       res.status(500).json({ message: "Failed to save wellness check-in" });
     }
+  });
+
+  // ====== AI Insights ======
+
+  // Generate personalised dosha explanation
+  app.post("/api/ai/dosha-explanation", isAuthenticated, async (req: any, res) => {
+    try {
+      const userId = req.userId;
+      const [assessment, profile] = await Promise.all([
+        storage.getDoshaAssessment(userId),
+        storage.getProfile(userId).catch(() => null),
+      ]);
+
+      if (!assessment) {
+        return res.status(400).json({ message: "No dosha assessment found." });
+      }
+
+      const explanation = await generateDoshaExplanation({
+        primaryDosha: assessment.primaryDosha,
+        secondaryDosha: assessment.secondaryDosha,
+        constitutionType: assessment.constitutionType,
+        vataPercent: assessment.vataPercent,
+        pittaPercent: assessment.pittaPercent,
+        kaphaPercent: assessment.kaphaPercent,
+        age: profile?.age,
+        gender: profile?.gender,
+      });
+
+      res.json({ explanation });
+    } catch (error: any) {
+      console.error("Error generating dosha explanation:", error?.message);
+      if (error?.status === 401 || error?.code === "invalid_api_key") {
+        return res.status(503).json({ message: "AI service unavailable." });
+      }
+      res.status(500).json({ message: "Failed to generate explanation." });
+    }
+  });
+
+  // Generate wellness insights from check-in comparison
+  app.post("/api/ai/wellness-insights", isAuthenticated, async (req: any, res) => {
+    try {
+      const userId = req.userId;
+      const [checkins, assessment] = await Promise.all([
+        storage.getWellnessCheckins(userId),
+        storage.getDoshaAssessment(userId),
+      ]);
+
+      if (!assessment) {
+        return res.status(400).json({ message: "No dosha assessment found." });
+      }
+      if (!checkins || checkins.length < 2) {
+        return res.status(400).json({ message: "Need at least 2 check-ins for insights." });
+      }
+
+      const baseline = checkins[0];
+      const latest = checkins[checkins.length - 1];
+      const markers = ["energy", "digestion", "sleep", "mood", "mentalClarity", "skinHealth", "immunity", "calmness"] as const;
+
+      const baselineData: Record<string, number> = {};
+      const latestData: Record<string, number> = {};
+      for (const m of markers) {
+        baselineData[m] = baseline[m];
+        latestData[m] = latest[m];
+      }
+
+      const insights = await generateWellnessInsights({
+        primaryDosha: assessment.primaryDosha,
+        secondaryDosha: assessment.secondaryDosha,
+        constitutionType: assessment.constitutionType,
+        baseline: baselineData,
+        latest: latestData,
+        checkinCount: checkins.length,
+        overallDelta: latest.overallScore - baseline.overallScore,
+      });
+
+      res.json({ insights });
+    } catch (error: any) {
+      console.error("Error generating wellness insights:", error?.message);
+      if (error?.status === 401 || error?.code === "invalid_api_key") {
+        return res.status(503).json({ message: "AI service unavailable." });
+      }
+      res.status(500).json({ message: "Failed to generate insights." });
+    }
+  });
+
+  // ====== Admin Routes ======
+  const FOOD_FILE = join(dirname(fileURLToPath(import.meta.url)), "data", "food_dataset.json");
+
+  const requireAdmin: RequestHandler = async (req: any, res, next) => {
+    const userId = (req.session as any)?.userId;
+    if (!userId) return res.status(401).json({ message: "Unauthorized" });
+    const user = await storage.getUser(userId);
+    if (!user?.email) return res.status(403).json({ message: "Forbidden" });
+    const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+    let isAdmin = false;
+    if (adminEmail) {
+      isAdmin = user.email.toLowerCase() === adminEmail;
+    } else {
+      const first = await storage.getFirstUser();
+      isAdmin = !!first && first.email?.toLowerCase() === user.email.toLowerCase();
+    }
+    if (!isAdmin) return res.status(403).json({ message: "Forbidden" });
+    (req as any).userId = userId;
+    next();
+  };
+
+  app.get("/api/admin/stats", requireAdmin, async (_req, res) => {
+    try { res.json(await storage.getAdminStats()); }
+    catch { res.status(500).json({ message: "Failed" }); }
+  });
+
+  app.get("/api/admin/users", requireAdmin, async (_req, res) => {
+    try { res.json(await storage.getAdminUsers()); }
+    catch { res.status(500).json({ message: "Failed" }); }
+  });
+
+  app.get("/api/admin/conversations", requireAdmin, async (_req, res) => {
+    try { res.json(await storage.getAdminConversations()); }
+    catch { res.status(500).json({ message: "Failed" }); }
+  });
+
+  app.get("/api/admin/foods", requireAdmin, (_req, res) => {
+    try {
+      const data = JSON.parse(readFileSync(FOOD_FILE, "utf-8"));
+      res.json(data.foods);
+    } catch { res.status(500).json({ message: "Failed to read foods" }); }
+  });
+
+  app.post("/api/admin/foods", requireAdmin, (req, res) => {
+    try {
+      const data = JSON.parse(readFileSync(FOOD_FILE, "utf-8"));
+      const food = req.body;
+      if (!food?.name || !food?.category) return res.status(400).json({ message: "Name and category are required" });
+      if (data.foods.find((f: any) => f.name.toLowerCase() === food.name.toLowerCase()))
+        return res.status(409).json({ message: "Food already exists" });
+      data.foods.push(food);
+      writeFileSync(FOOD_FILE, JSON.stringify(data, null, 2));
+      res.json({ success: true });
+    } catch { res.status(500).json({ message: "Failed to add food" }); }
+  });
+
+  app.delete("/api/admin/foods/:name", requireAdmin, (req, res) => {
+    try {
+      const data = JSON.parse(readFileSync(FOOD_FILE, "utf-8"));
+      const name = decodeURIComponent(req.params.name);
+      data.foods = data.foods.filter((f: any) => f.name.toLowerCase() !== name.toLowerCase());
+      writeFileSync(FOOD_FILE, JSON.stringify(data, null, 2));
+      res.json({ success: true });
+    } catch { res.status(500).json({ message: "Failed to delete food" }); }
   });
 
   return httpServer;
